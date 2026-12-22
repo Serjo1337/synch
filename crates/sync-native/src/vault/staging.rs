@@ -212,7 +212,12 @@ impl Staging {
     // Publication and cancellation may both follow an asynchronous snapshot
     // check. Never rename or unlink a different file that took the temp name.
     fn check_name(&self, open: &fs::Metadata) -> Result<fs::Metadata> {
-        check_name(&self.vault, &self.directory, self.tmp.as_ref().unwrap(), open)
+        check_name(
+            &self.vault,
+            &self.directory,
+            self.tmp.as_ref().unwrap(),
+            open,
+        )
     }
 }
 

@@ -59,9 +59,9 @@ impl<E: Send + 'static> Crypto for AsyncCrypto<E> {
         let plaintext = plaintext.clone();
         handle
             .spawn_blocking(move || {
-                futures_executor::block_on(NativeCrypto.seal(
-                    &key, &nonce, &aad, &header, &plaintext,
-                ))
+                futures_executor::block_on(
+                    NativeCrypto.seal(&key, &nonce, &aad, &header, &plaintext),
+                )
             })
             .await
             .map_err(|_| map_err(CryptoError::Seal))?

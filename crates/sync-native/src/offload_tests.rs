@@ -46,7 +46,9 @@ fn run_mixed_workload(blocks: usize, notes: usize) -> WorkloadMetrics {
     let vault_dir = temp.path().join("vault");
     fs::create_dir(&vault_dir).unwrap();
     let data = AppData::at(&data_dir).unwrap();
-    let (_replica, store) = data.connect(&vault_dir, "https://bench", "vault-1").unwrap();
+    let (_replica, store) = data
+        .connect(&vault_dir, "https://bench", "vault-1")
+        .unwrap();
     let vault = Vault::new(&vault_dir, &data_dir).unwrap();
 
     let key = Zeroizing::new(vec![0x42u8; 32]);
@@ -97,9 +99,8 @@ fn run_mixed_workload(blocks: usize, notes: usize) -> WorkloadMetrics {
                 let (tx, rx) = tokio::sync::oneshot::channel::<Result<()>>();
                 tasks.spawn(async move {
                     let res = async {
-                        let block_id: Id = format!("00000000-0000-4000-8000-{i:012}")
-                            .parse()
-                            .unwrap();
+                        let block_id: Id =
+                            format!("00000000-0000-4000-8000-{i:012}").parse().unwrap();
                         let block = Block {
                             id: block_id,
                             length: payload.len() as u32,
@@ -141,16 +142,16 @@ fn run_mixed_workload(blocks: usize, notes: usize) -> WorkloadMetrics {
                             .await
                             .map_err(|e| Error::Local(format!("{e:?}")))?;
                         let expected = digest(&note);
-                        let opened = blob::decrypt(
-                            &cipher,
-                            &encrypted,
-                            &id,
-                            Some(&expected),
-                            |m| Error::Local(m.into()),
-                        )
-                        .await?;
+                        let opened =
+                            blob::decrypt(&cipher, &encrypted, &id, Some(&expected), |m| {
+                                Error::Local(m.into())
+                            })
+                            .await?;
                         let (_, content) = opened
-                            .verify(async |b| Ok((digest(&b), b)), || Error::Local("hash".into()))
+                            .verify(
+                                async |b| Ok((digest(&b), b)),
+                                || Error::Local("hash".into()),
+                            )
                             .await?;
                         let path = format!("notes/note-{i}.md");
                         let ready = vault.stage_verified(&path, &content).await?;
@@ -197,7 +198,9 @@ fn local_pool_timer_stays_responsive_during_sqlite_disk_and_crypto_work() {
     let vault_dir = temp.path().join("vault");
     fs::create_dir(&vault_dir).unwrap();
     let data = AppData::at(&data_dir).unwrap();
-    let (_replica, store) = data.connect(&vault_dir, "https://bench", "vault-1").unwrap();
+    let (_replica, store) = data
+        .connect(&vault_dir, "https://bench", "vault-1")
+        .unwrap();
     let vault = Vault::new(&vault_dir, &data_dir).unwrap();
 
     let crypto = Rc::new(AsyncCrypto::default());
@@ -253,7 +256,9 @@ fn local_pool_timer_stays_responsive_during_sqlite_disk_and_crypto_work() {
                         let opened = crypto.open(&key, &nonce, b"aad", &sealed, 3).await?;
                         assert_eq!(opened.len(), payload.len());
                         vault.mkdir("attachments").await?;
-                        vault.binary(&format!("attachments/b-{i}.bin"), &opened).await?;
+                        vault
+                            .binary(&format!("attachments/b-{i}.bin"), &opened)
+                            .await?;
                         store.checkpoint(u64::from(i) + 1).await?;
                         Ok(())
                     }
@@ -279,16 +284,16 @@ fn local_pool_timer_stays_responsive_during_sqlite_disk_and_crypto_work() {
                             .await
                             .map_err(|e| Error::Local(format!("{e:?}")))?;
                         let expected = digest(&note);
-                        let opened = blob::decrypt(
-                            &cipher,
-                            &encrypted,
-                            &id,
-                            Some(&expected),
-                            |m| Error::Local(m.into()),
-                        )
-                        .await?;
+                        let opened =
+                            blob::decrypt(&cipher, &encrypted, &id, Some(&expected), |m| {
+                                Error::Local(m.into())
+                            })
+                            .await?;
                         let (_, content) = opened
-                            .verify(async |b| Ok((digest(&b), b)), || Error::Local("hash".into()))
+                            .verify(
+                                async |b| Ok((digest(&b), b)),
+                                || Error::Local("hash".into()),
+                            )
                             .await?;
                         let path = format!("notes/{i}.md");
                         let ready = vault.stage_verified(&path, &content).await?;
@@ -314,9 +319,7 @@ fn local_pool_timer_stays_responsive_during_sqlite_disk_and_crypto_work() {
     let total_ms = start.elapsed().as_secs_f64() * 1000.0;
     let max_stall = max_stall_ms.get();
     let tick_count = ticks.get();
-    println!(
-        "STALL_TEST total_ms={total_ms:.2} max_stall_ms={max_stall:.2} ticks={tick_count}"
-    );
+    println!("STALL_TEST total_ms={total_ms:.2} max_stall_ms={max_stall:.2} ticks={tick_count}");
     assert!(
         tick_count >= 10,
         "expected periodic 5 ms timer to keep firing on LocalPool during offload; got {tick_count} ticks in {total_ms:.2} ms (max_stall_ms={max_stall:.2})"
@@ -341,53 +344,51 @@ fn dropping_unpublished_ready_cleans_verified_temp_without_blocking_and_guards_r
     let body = b"staged payload".to_vec();
 
     let mut executor = Executor::default();
-    executor
-        .run(async {
-            let encrypted = cipher.encrypt_blob(&body, "blob-1").await.unwrap();
-            let expected = digest(&body);
-            let opened = blob::decrypt(
-                &cipher,
-                &encrypted,
-                "blob-1",
-                Some(&expected),
-                |m| Error::Local(m.into()),
+    executor.run(async {
+        let encrypted = cipher.encrypt_blob(&body, "blob-1").await.unwrap();
+        let expected = digest(&body);
+        let opened = blob::decrypt(&cipher, &encrypted, "blob-1", Some(&expected), |m| {
+            Error::Local(m.into())
+        })
+        .await
+        .unwrap();
+        let (_, content) = opened
+            .verify(
+                async |b| Ok((digest(&b), b)),
+                || Error::Local("hash".into()),
             )
             .await
             .unwrap();
-            let (_, content) = opened
-                .verify(async |b| Ok((digest(&b), b)), || Error::Local("hash".into()))
-                .await
-                .unwrap();
 
-            // Case 1: drop an unpublished staged write; verified temp file should be cleaned up.
-            let ready = vault.stage_verified("note.md", &content).await.unwrap();
-            drop(ready);
+        // Case 1: drop an unpublished staged write; verified temp file should be cleaned up.
+        let ready = vault.stage_verified("note.md", &content).await.unwrap();
+        drop(ready);
 
-            // Wait briefly for the spawned blocking cleanup task to unlink the temp file.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while fs::read_dir(dir.path()).unwrap().count() > 0 {
-                assert!(Instant::now() < deadline, "temp file was not cleaned up");
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+        // Wait briefly for the spawned blocking cleanup task to unlink the temp file.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fs::read_dir(dir.path()).unwrap().count() > 0 {
+            assert!(Instant::now() < deadline, "temp file was not cleaned up");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
-            // Case 2: replace the temp name with an unrelated file; drop must NOT unlink it.
-            let ready = vault.stage_verified("note.md", &content).await.unwrap();
-            let tmp_path = fs::read_dir(dir.path())
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .find(|p| {
-                    p.file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .starts_with(".synch-write-")
-                })
-                .expect("expected staged temp file");
-            fs::rename(&tmp_path, dir.path().join("moved")).unwrap();
-            fs::write(&tmp_path, b"user-file").unwrap();
-            drop(ready);
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            assert_eq!(fs::read(&tmp_path).unwrap(), b"user-file");
-        });
+        // Case 2: replace the temp name with an unrelated file; drop must NOT unlink it.
+        let ready = vault.stage_verified("note.md", &content).await.unwrap();
+        let tmp_path = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".synch-write-")
+            })
+            .expect("expected staged temp file");
+        fs::rename(&tmp_path, dir.path().join("moved")).unwrap();
+        fs::write(&tmp_path, b"user-file").unwrap();
+        drop(ready);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(fs::read(&tmp_path).unwrap(), b"user-file");
+    });
 }
 
 #[test]
@@ -406,7 +407,10 @@ fn async_crypto_round_trips_below_and_above_offload_threshold() {
             OFFLOAD_THRESHOLD + 4096,
         ] {
             let plain = vec![0x5Au8; size];
-            let sealed = crypto.seal(&key, &nonce, aad, header, &plain).await.unwrap();
+            let sealed = crypto
+                .seal(&key, &nonce, aad, header, &plain)
+                .await
+                .unwrap();
             assert!(sealed.starts_with(header));
             let opened = crypto
                 .open(&key, &nonce, aad, &sealed, header.len())
@@ -436,7 +440,9 @@ fn store_inspect_and_lock_lifetime_work_outside_tokio_runtime() {
     let vault_dir = temp.path().join("vault");
     fs::create_dir(&vault_dir).unwrap();
     let data = AppData::at(&data_dir).unwrap();
-    let (replica, store) = data.connect(&vault_dir, "https://server", "vault-1").unwrap();
+    let (replica, store) = data
+        .connect(&vault_dir, "https://server", "vault-1")
+        .unwrap();
 
     futures_executor::block_on(async {
         store.checkpoint(42).await.unwrap();
@@ -456,7 +462,10 @@ fn store_inspect_and_lock_lifetime_work_outside_tokio_runtime() {
             bytes: b"remote-bytes".to_vec(),
             cached_at: 456.0,
         })]);
-        let _ = store.commit_remote(Op::Reconcile(vec![]), blobs).await.unwrap();
+        let _ = store
+            .commit_remote(Op::Reconcile(vec![]), blobs)
+            .await
+            .unwrap();
     });
 
     // Clone holds the worker and writer.lock alive until the last handle drops.
@@ -467,7 +476,7 @@ fn store_inspect_and_lock_lifetime_work_outside_tokio_runtime() {
     // Read-only inspect works outside Tokio while the writer holds the lock.
     let inspected = replica.inspect().unwrap();
     assert_eq!(inspected.identity().unwrap().2, 42);
-    assert_eq!(inspected.progress().unwrap().1, false);
+    assert!(!inspected.progress().unwrap().1);
     drop(inspected);
 
     // Dropping the last Store handle closes SQLite and releases writer.lock synchronously.

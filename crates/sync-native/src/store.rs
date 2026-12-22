@@ -15,6 +15,8 @@ use crate::{
 };
 
 mod entries;
+#[cfg(any(test, synch_adaptive_e2e))]
+mod inspection;
 mod plan_index;
 pub use plan_index::PlanIndex;
 
@@ -171,6 +173,9 @@ impl Store {
                 "Replica belongs to another server or vault".into(),
             ));
         }
+        // Additive indexes also stay current when an older writer opens a
+        // v1 replica. Read-only inspection never needs to install them.
+        tx.execute_batch(entries::WATCH_INDEXES)?;
         tx.commit()?;
         let worker = Worker::spawn(db, lock)?;
         Ok(Self(Rc::new(Inner {
@@ -245,9 +250,11 @@ impl Store {
 }
 
 fn read_identity(db: &Connection) -> Result<(String, String, u64)> {
-    Ok(db.query_row("SELECT local_id,remote_id,cursor FROM metadata", [], |r| {
-        Ok((r.get(0)?, r.get(1)?, unsigned(r, 2)?))
-    })?)
+    Ok(
+        db.query_row("SELECT local_id,remote_id,cursor FROM metadata", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, unsigned(r, 2)?))
+        })?,
+    )
 }
 
 fn read_progress(db: &Connection) -> Result<(store::Progress, bool)> {
