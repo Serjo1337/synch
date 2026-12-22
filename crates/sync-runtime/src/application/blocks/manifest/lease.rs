@@ -1,7 +1,11 @@
 //! One read ID per attempt, scoped to the exact entry revision. GETs do
 //! not renew the 15 minute lease. Count request time against its lifetime.
 use super::*;
-use std::{cell::RefCell, future::poll_fn, task::{Poll, Waker}};
+use std::{
+    cell::RefCell,
+    future::poll_fn,
+    task::{Poll, Waker},
+};
 
 const LEASE_MS: f64 = 15. * 60_000.;
 
@@ -204,8 +208,7 @@ impl<'a, 't, H: Host, T: Tables<Error: Into<H::Error>>> Lease<'a, 't, H, T> {
         match reply {
             Reply::Ciphertext(bytes) => match slot_grant {
                 Some(grant) => {
-                    let cap = bytes.capacity_bytes();
-                    if cap <= limit as u64 || grant.try_grow_to(cap)? {
+                    if bytes.capacity_bytes() <= limit as u64 {
                         grant.track(bytes)
                     } else {
                         drop(grant);

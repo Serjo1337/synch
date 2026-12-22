@@ -1,5 +1,5 @@
 use super::*;
-use crate::memory::{FixedProfile, ResourceLimits};
+use crate::memory::{ResourceLimits, ResourceProfile};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -205,7 +205,9 @@ impl Crypto for FastCrypto {
     fn random(&self, out: &mut [u8]) -> Result<(), Self::Error> {
         let mut x = self.rng.get().wrapping_add(1);
         for chunk in out.chunks_mut(8) {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let bytes = x.to_le_bytes();
             chunk.copy_from_slice(&bytes[..chunk.len()]);
         }
@@ -460,7 +462,9 @@ impl PipeClient {
 
     fn blocks(&self) -> Blocks<'_, Self, Memory> {
         Blocks {
+            batches: None,
             grant: None,
+            note_queued: None,
             generation: self.stages().and_then(StageQueue::generation),
             pipeline: None,
             host: self.clone(),
@@ -492,7 +496,10 @@ impl Host for PipeClient {
     fn invalid(message: &str) -> String {
         message.into()
     }
-    async fn list(&self, _: &crate::pull::Request) -> Result<crate::application::blocks::Page, String> {
+    async fn list(
+        &self,
+        _: &crate::pull::Request,
+    ) -> Result<crate::application::blocks::Page, String> {
         Err("unused".into())
     }
     fn server_code(error: &String) -> Option<String> {
@@ -509,6 +516,9 @@ impl Host for PipeClient {
     }
     fn rejected(&self, e: ServerRejection) -> String {
         e.code
+    }
+    fn batch_error(code: String) -> String {
+        code
     }
     fn uuid(&self) -> Result<Id, String> {
         Ok(id(self.0.next_id.replace(self.0.next_id.get() + 1)))
@@ -534,12 +544,17 @@ impl Host for PipeClient {
     fn cipher(&self) -> &Cipher<FastCrypto> {
         &self.0.cipher
     }
+    fn cancellation_session(&self) -> Result<NegotiatedSession, String> {
+        self.session("", false)
+    }
     fn session(&self, _: &str, _: bool) -> Result<NegotiatedSession, String> {
         Ok(NegotiatedSession {
             capabilities: Capabilities {
                 deployment: Deployment::SelfHosted,
                 api_version: None,
                 presence: false,
+                block_get_batch: None,
+                block_put_batch: None,
             },
             protocol: SyncProtocol::V3,
         })
@@ -796,7 +811,10 @@ impl http::Host for PipeClient {
                     .as_array()
                     .is_some_and(|arr| arr.iter().any(|entry| entry["id"] == parts[6]))
                     || cursor["last"]["id"] == parts[6];
-                assert!(recorded, "PUT issued for object not recorded in cursor: {cursor}");
+                assert!(
+                    recorded,
+                    "PUT issued for object not recorded in cursor: {cursor}"
+                );
 
                 s.seen_bodies
                     .borrow_mut()
@@ -846,12 +864,7 @@ impl http::Host for PipeClient {
                     |(_, parent)| json!(parent),
                 );
                 let parent: Id = response["parentId"].as_str().unwrap().parse().unwrap();
-                let mut children = s
-                    .members
-                    .borrow()
-                    .get(&parent)
-                    .cloned()
-                    .unwrap_or_default();
+                let mut children = s.members.borrow().get(&parent).cloned().unwrap_or_default();
                 for child in &mut children {
                     let cid: Id = child["blobId"].as_str().unwrap().parse().unwrap();
                     child["state"] = json!(if s.objects.borrow().contains_key(&cid) {
@@ -873,12 +886,12 @@ impl http::Host for PipeClient {
     }
 }
 
-fn fixed_budget(
-    profile: FixedProfile,
+fn adaptive_budget(
+    profile: ResourceProfile,
     caps: ResourceLimits,
     blocks_target: Option<u64>,
 ) -> ByteBudget<Vec<u8>, String> {
-    let budget = ByteBudget::fixed(
+    let budget = ByteBudget::adaptive(
         profile,
         None,
         caps,
@@ -899,14 +912,14 @@ fn fixed_budget(
 fn desktop_and_mobile_concurrency_windows_and_regression_guard() {
     let file = Rc::new(SyntheticFile::new(6, MIN_BLOCK));
     for (profile, blocks_target, expected_w) in [
-        (FixedProfile::Cli, Some(2), 2),
-        (FixedProfile::ObsidianDesktop, Some(3), 3),
-        (FixedProfile::ObsidianMobile, None, 1),
+        (ResourceProfile::Cli, Some(2), 2),
+        (ResourceProfile::ObsidianDesktop, Some(3), 3),
+        (ResourceProfile::ObsidianMobile, None, 1),
     ] {
         let server = Rc::<PipeServer>::default();
         server.rtt_ms.set(100);
 
-        let upload_budget = fixed_budget(profile, ResourceLimits::default(), blocks_target);
+        let upload_budget = adaptive_budget(profile, ResourceLimits::default(), blocks_target);
         let uploader = PipeClient::new(&server, &file, upload_budget.clone(), 16 << 20);
         let res = server
             .clock
@@ -927,7 +940,7 @@ fn desktop_and_mobile_concurrency_windows_and_regression_guard() {
         assert!(upload_budget.is_idle());
 
         server.reset_peaks();
-        let download_budget = fixed_budget(profile, ResourceLimits::default(), blocks_target);
+        let download_budget = adaptive_budget(profile, ResourceLimits::default(), blocks_target);
         let downloader = PipeClient::new(&server, &file, download_budget.clone(), 16 << 20);
         let remote = server.remote();
         server
@@ -971,7 +984,7 @@ fn dynamic_fallback_to_window_one_when_budget_lacks_extra_headroom() {
         ..Default::default()
     };
 
-    let upload_budget = fixed_budget(FixedProfile::Cli, tight_upload_caps, Some(3));
+    let upload_budget = adaptive_budget(ResourceProfile::Cli, tight_upload_caps, Some(3));
     let uploader = PipeClient::new(&server, &file, upload_budget.clone(), 0);
     assert_eq!(
         server
@@ -988,7 +1001,7 @@ fn dynamic_fallback_to_window_one_when_budget_lacks_extra_headroom() {
         protected_bytes: protected,
         ..Default::default()
     };
-    let download_budget = fixed_budget(FixedProfile::Cli, tight_download_caps, Some(3));
+    let download_budget = adaptive_budget(ResourceProfile::Cli, tight_download_caps, Some(3));
     let downloader = PipeClient::new(&server, &file, download_budget.clone(), 0);
     let remote = server.remote();
     server
@@ -1009,7 +1022,7 @@ fn concurrent_gets_share_single_flight_lease_renewal() {
     let server = Rc::<PipeServer>::default();
     server.rtt_ms.set(50);
 
-    let upload_budget = fixed_budget(FixedProfile::Cli, ResourceLimits::default(), Some(3));
+    let upload_budget = adaptive_budget(ResourceProfile::Cli, ResourceLimits::default(), Some(3));
     let uploader = PipeClient::new(&server, &file, upload_budget.clone(), 16 << 20);
     server
         .clock
@@ -1019,14 +1032,18 @@ fn concurrent_gets_share_single_flight_lease_renewal() {
     // Jump clock past LEASE_MS / 2 (450_000 ms) during the 1st block GET so the
     // next wave of 3 concurrent GETs all see an expired half-life simultaneously.
     server.jump_clock_on_get.set(Some((1, 500_000)));
-    let download_budget = fixed_budget(FixedProfile::Cli, ResourceLimits::default(), Some(3));
+    let download_budget = adaptive_budget(ResourceProfile::Cli, ResourceLimits::default(), Some(3));
     let downloader = PipeClient::new(&server, &file, download_budget.clone(), 16 << 20);
     let remote = server.remote();
     server
         .clock
         .run(downloader.blocks().install(&remote))
         .unwrap();
-    assert_eq!(server.renewals.get(), 1, "expected exactly one shared renewal");
+    assert_eq!(
+        server.renewals.get(),
+        1,
+        "expected exactly one shared renewal"
+    );
     assert_eq!(
         *downloader.0.downloaded_digest.borrow(),
         Some(file.file.sha256)
@@ -1049,7 +1066,7 @@ fn multi_in_flight_upload_recovery_retry_eviction_and_missing_count_check() {
         server.fail_put_at.set(2);
         server.status_error.set(Some("disconnected"));
 
-        let budget = fixed_budget(FixedProfile::Cli, ResourceLimits::default(), Some(3));
+        let budget = adaptive_budget(ResourceProfile::Cli, ResourceLimits::default(), Some(3));
         let client = PipeClient::new(&server, &file, budget.clone(), 16 << 20);
         let err = server
             .clock
@@ -1124,7 +1141,11 @@ fn multi_in_flight_upload_recovery_retry_eviction_and_missing_count_check() {
     server.rtt_ms.set(50);
     server.fail_put_at.set(1);
     server.status_error.set(Some("disconnected"));
-    let budget = fixed_budget(FixedProfile::ObsidianMobile, ResourceLimits::default(), None);
+    let budget = adaptive_budget(
+        ResourceProfile::ObsidianMobile,
+        ResourceLimits::default(),
+        None,
+    );
     let client = PipeClient::new(&server, &file, budget.clone(), 16 << 20);
     assert!(
         server
@@ -1165,7 +1186,7 @@ fn failing_block_get_or_put_cancels_in_flight_without_leaking_permits_or_holds()
     // 1. Failing block PUT aborts remaining in-flight PUTs without leaking permits or holds.
     server.fail_put_at.set(2);
     server.status_error.set(Some("put_status_failed"));
-    let upload_budget = fixed_budget(FixedProfile::Cli, ResourceLimits::default(), Some(3));
+    let upload_budget = adaptive_budget(ResourceProfile::Cli, ResourceLimits::default(), Some(3));
     let uploader = PipeClient::new(&server, &file, upload_budget.clone(), 0);
     let err = server
         .clock
@@ -1174,14 +1195,17 @@ fn failing_block_get_or_put_cancels_in_flight_without_leaking_permits_or_holds()
     assert_eq!(err, "put_status_failed");
     assert_eq!(server.in_flight_puts.get(), 0);
     assert_eq!(server.in_flight_http.get(), 0);
-    assert!(upload_budget.is_idle(), "leaked permits or holds after failed PUT");
+    assert!(
+        upload_budget.is_idle(),
+        "leaked permits or holds after failed PUT"
+    );
 
     // Complete upload cleanly so we can test failing block GET.
     server.fail_put_at.set(0);
     server.status_error.set(None);
     let clean_server = Rc::<PipeServer>::default();
     clean_server.rtt_ms.set(100);
-    let clean_budget = fixed_budget(FixedProfile::Cli, ResourceLimits::default(), Some(3));
+    let clean_budget = adaptive_budget(ResourceProfile::Cli, ResourceLimits::default(), Some(3));
     let clean_uploader = PipeClient::new(&clean_server, &file, clean_budget.clone(), 16 << 20);
     clean_server
         .clock
@@ -1191,7 +1215,7 @@ fn failing_block_get_or_put_cancels_in_flight_without_leaking_permits_or_holds()
 
     // 2. Failing block GET aborts remaining in-flight GETs without leaking permits or holds.
     clean_server.fail_get_at.set(2);
-    let download_budget = fixed_budget(FixedProfile::Cli, ResourceLimits::default(), Some(3));
+    let download_budget = adaptive_budget(ResourceProfile::Cli, ResourceLimits::default(), Some(3));
     let downloader = PipeClient::new(&clean_server, &file, download_budget.clone(), 16 << 20);
     let remote = clean_server.remote();
     let err = clean_server
@@ -1222,7 +1246,11 @@ fn benchmark_50_block_manifest_pipelining_rtt() {
             server.rtt_ms.set(rtt_ms);
 
             // Upload benchmark
-            let up_budget = fixed_budget(FixedProfile::Cli, ResourceLimits::default(), Some(window));
+            let up_budget = adaptive_budget(
+                ResourceProfile::Cli,
+                ResourceLimits::default(),
+                Some(window),
+            );
             let uploader = PipeClient::new(&server, &file, up_budget.clone(), 0);
             let up_start = server.clock.now();
             assert_eq!(
@@ -1240,8 +1268,11 @@ fn benchmark_50_block_manifest_pipelining_rtt() {
 
             // Download benchmark
             server.reset_peaks();
-            let down_budget =
-                fixed_budget(FixedProfile::Cli, ResourceLimits::default(), Some(window));
+            let down_budget = adaptive_budget(
+                ResourceProfile::Cli,
+                ResourceLimits::default(),
+                Some(window),
+            );
             let downloader = PipeClient::new(&server, &file, down_budget.clone(), 0);
             let remote = server.remote();
             let down_start = server.clock.now();
@@ -1293,7 +1324,9 @@ fn benchmark_50_block_manifest_pipelining_rtt() {
 
     let mut unique_rtts = BTreeSet::new();
     println!("\n=== 50-block (200 MiB) Manifest Pipelining Benchmark ===");
-    println!("| RTT (ms) | W | Upload (ms) | Up Peak HTTP | Up Peak MiB | Download (ms) | Down Peak HTTP | Down Peak MiB |");
+    println!(
+        "| RTT (ms) | W | Upload (ms) | Up Peak HTTP | Up Peak MiB | Download (ms) | Down Peak HTTP | Down Peak MiB |"
+    );
     println!("|---:|---:|---:|---:|---:|---:|---:|---:|");
     for (rtt, w, up_ms, up_http, up_bytes, down_ms, down_http, down_bytes) in results {
         unique_rtts.insert(rtt);

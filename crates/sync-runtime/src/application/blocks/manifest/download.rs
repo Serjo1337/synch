@@ -1,5 +1,5 @@
 //! Verify each parent's edges and each occurrence before publishing a file.
-//! Hold only one page of records and one plaintext block at a time.
+//! Reuse authenticated runs within one page, never across leases or parents.
 use super::*;
 use futures_util::stream::{FuturesOrdered, StreamExt};
 use lease::Lease;
@@ -364,40 +364,70 @@ impl<H: Host, T: Tables<Error: Into<H::Error>>> Lease<'_, '_, H, T> {
                 } else {
                     break;
                 };
+                // Collapse consecutive identical authenticated descriptors
+                // into a single GET and reuse the verified plaintext run.
+                let mut run_len = 1usize;
+                while records.get(next_idx + run_len) == Some(&block) {
+                    run_len += 1;
+                }
                 in_flight.push_back(async move {
                     let bytes = self
                         .object_pipelined(block.id, page, limit, window, slot_grant)
                         .await?;
-                    Ok::<_, H::Error>((block, uses_slot1, bytes))
+                    Ok::<_, H::Error>((block, run_len, uses_slot1, bytes))
                 });
-                next_idx += 1;
+                next_idx += run_len;
             }
             let Some(result) = in_flight.next().await else {
                 break;
             };
-            let (block, uses_slot1, bytes) = result?;
+            let (block, run_len, uses_slot1, bytes) = result?;
             let plain = engine.crypto(cipher.open_block(block, &bytes)).await?;
-            let _plain = engine.grant()?.hold(plain.capacity_bytes())?;
+            let verified = engine.grant()?.track(plain)?;
             drop(bytes);
-            output.remaining = output
-                .remaining
-                .checked_sub(plain.len() as u64)
-                .ok_or_else(|| H::invalid("Oversized manifest download"))?;
-            engine
-                .stage(ResourceStage::Cpu, async {
-                    for start in (0..plain.len()).step_by(scratch.len()) {
-                        let len = scratch.len().min(plain.len() - start);
-                        plain.read(start, &mut scratch[..len]);
-                        output.hash.update(&scratch[..len]);
+            // Compare the complete authenticated descriptor (ID, length and
+            // digest). The stage owns each append, so charge its independent
+            // copy against the space vacated by the ciphertext. Move the
+            // original on the last occurrence, including every unique block.
+            let mut repeated = Some(verified);
+            for occ in 0..run_len {
+                if occ > 0 {
+                    if output.remaining != output.length {
+                        engine.boundary(self.path, false).await?;
                     }
-                    Ok(())
-                })
-                .await?;
-            engine.check(self.path, false)?;
-            output.stage = engine
-                .stage(ResourceStage::Disk, output.stage.append(plain))
-                .await?;
-            drop(_plain);
+                    // A long run can outlive the lease even without further GETs.
+                    self.renew().await?;
+                    self.ensure_active()?;
+                }
+                let next = if occ + 1 < run_len {
+                    let source = repeated.as_ref().expect("repeated block present");
+                    engine.grant()?.allocate(block.length.into(), || {
+                        Ok(source.copy_range(0, source.len()))
+                    })?
+                } else {
+                    repeated.take().expect("repeated block present")
+                };
+                let (plain, _hold) = next.into_parts();
+                output.remaining = output
+                    .remaining
+                    .checked_sub(plain.len() as u64)
+                    .ok_or_else(|| H::invalid("Oversized manifest download"))?;
+                engine
+                    .stage(ResourceStage::Cpu, async {
+                        for start in (0..plain.len()).step_by(scratch.len()) {
+                            let len = scratch.len().min(plain.len() - start);
+                            plain.read(start, &mut scratch[..len]);
+                            output.hash.update(&scratch[..len]);
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                engine.check(self.path, false)?;
+                output.stage = engine
+                    .stage(ResourceStage::Disk, output.stage.append(plain))
+                    .await?;
+                drop(_hold);
+            }
             if uses_slot1 {
                 slot1_in_use = false;
             }

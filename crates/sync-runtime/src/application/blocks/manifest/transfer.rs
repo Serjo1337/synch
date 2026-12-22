@@ -185,7 +185,7 @@ impl<
         Ok(())
     }
 
-    async fn begin(&self, children: &[Child]) -> Result<(), H::Error> {
+    async fn begin(&self, children: &[Child], sending: Hold) -> Result<(), H::Error> {
         let kind = match self.manifest.members() {
             Members::Blocks(_) => MemberKind::Block,
             Members::Pages(_) => MemberKind::Page,
@@ -204,7 +204,13 @@ impl<
                 },
             )
             .map_err(H::invalid)?;
-        let status = self.control(request).await?;
+        let Reply::Json(status) = self
+            .engine
+            .begin_upload(&self.target.path, request, None, sending)
+            .await?
+        else {
+            return Err(H::invalid("Missing manifest transfer response"));
+        };
         if !self.valid(&status)
             || status["phase"] != "open"
             || status["root"]["state"] != "missing"
@@ -236,14 +242,7 @@ impl<
     /// Inspect only this object's parent. A pending storage write or an
     /// incomplete status response is never evidence that a PUT can be retried.
     async fn object_status(&self, sent: &Sent) -> Result<(bool, usize), H::Error> {
-        object_status(
-            self.engine,
-            &self.target.path,
-            self.upload,
-            self.size,
-            sent,
-        )
-        .await
+        object_status(self.engine, &self.target.path, self.upload, self.size, sent).await
     }
 
     async fn confirmed(&self, sent: &Sent) -> Result<bool, H::Error> {
@@ -280,21 +279,17 @@ impl<
         self.journal.confirm(sent.id).await
     }
 
-    async fn send_body_for(
-        &self,
-        sent: &Sent,
-        bytes: Charged<H::Bytes>,
-    ) -> Result<(), H::Error> {
+    async fn send_body_for(&self, sent: &Sent, bytes: Charged<H::Bytes>) -> Result<(), H::Error> {
         let request = self
             .upload
             .put(sent.id, sent.kind, sent.size, sent.checksum)
             .map_err(H::invalid)?;
         let cache = self.engine.host.cache()?;
         let mut retry = upload::RetryBody {
-            cache: &cache,
-            vault: &self.engine.vault.to_string(),
-            root: &sent.id.to_string(),
-            metadata: &self.journal.cache_scope(),
+            cache,
+            vault: self.engine.vault.to_string(),
+            root: sent.id.to_string(),
+            metadata: self.journal.cache_scope(),
             bytes: Some(bytes),
         };
         // Retain just this ciphertext while resolving an ambiguous PUT.
@@ -461,8 +456,8 @@ impl<
         Ok(())
     }
 
-    pub(super) async fn run(mut self, plan: Plan) -> Result<(), H::Error> {
-        self.begin(&plan.root.children).await?;
+    pub(super) async fn run(mut self, plan: Plan, sending: Hold) -> Result<(), H::Error> {
+        self.begin(&plan.root.children, sending).await?;
         self.declarations(&plan).await?;
         self.objects(&plan, None).await
     }
@@ -640,7 +635,9 @@ async fn object_status<H: Host, T: Tables<Error: Into<H::Error>>>(
     let mut after = None;
     let key = id.to_string();
     for batch in 0..PAGE_SIZE.div_ceil(BATCH_SIZE) {
-        let request = upload.status(parent, after.as_deref()).map_err(H::invalid)?;
+        let request = upload
+            .status(parent, after.as_deref())
+            .map_err(H::invalid)?;
         let reply = engine
             .control(
                 ResourceStage::Http,
@@ -709,10 +706,10 @@ async fn send_block_body<H: Host, T: Tables<Error: Into<H::Error>>>(
     let vault = engine.vault.to_string();
     let root = sent.id.to_string();
     let mut retry = upload::RetryBody {
-        cache: &cache,
-        vault: &vault,
-        root: &root,
-        metadata: cache_scope,
+        cache,
+        vault,
+        root,
+        metadata: cache_scope.to_string(),
         bytes: Some(bytes),
     };
     for attempt in 0..2 {
