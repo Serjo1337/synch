@@ -3,11 +3,7 @@ import { setIcon, type Plugin } from "obsidian";
 
 import { t } from "../../i18n";
 import { formatSyncStatusLabel } from "../../i18n/sync-status";
-import type {
-  AppWithSettings,
-  SynchStorageDisplayState,
-  SynchSyncState,
-} from "../contracts";
+import type { AppWithSettings, SynchStorageDisplayState, SynchSyncState } from "../contracts";
 import { createNativeIconButton } from "../native-button";
 
 import { openSynchStatusMenu } from "./status-menu";
@@ -35,6 +31,7 @@ export interface SynchStatusBarController extends SynchStatusBarState, SynchStat
 export const STATUS_BAR_STATE_CLASSES = [
   "synch-status-not-ready",
   "synch-status-paused",
+  "synch-status-server-paused",
   "synch-status-pending",
   "synch-status-reconciling",
   "synch-status-syncing",
@@ -51,6 +48,8 @@ export function getStatusBarStateClass(state: SynchSyncState): string {
       return "synch-status-not-ready";
     case "paused":
       return "synch-status-paused";
+    case "server_paused":
+      return "synch-status-server-paused";
     case "pending":
       return "synch-status-pending";
     case "reconciling":
@@ -76,6 +75,8 @@ export function getStatusBarIcon(state: SynchSyncState): string {
       return "circle";
     case "paused":
       return "pause";
+    case "server_paused":
+      return "triangle-alert";
     case "pending":
       return "clock";
     case "reconciling":
@@ -105,11 +106,14 @@ export function getStatusSummary(source: SynchStatusBarState) {
   const storage = source.getStorageDisplayState();
   const conflictCount = Math.max(0, source.getConflictCount?.() ?? 0);
   const hasStorageWarning = storage !== "normal";
-  const label = storage === "needs_more_storage"
-    ? t("storage.needsMore")
-    : hasStorageWarning
-      ? t("status.storageAlmostFull")
-      : formatSyncStatusLabel(state, percent, source.getSyncProgress?.());
+  const label =
+    storage === "needs_more_storage"
+      ? t("storage.needsMore")
+      : storage === "near_limit"
+        ? t("status.storageAlmostFull")
+        : storage === "approaching_limit"
+          ? t("status.storageApproachingLimit")
+          : formatSyncStatusLabel(state, percent, source.getSyncProgress?.());
   const icon = hasStorageWarning ? "triangle-alert" : getStatusBarIcon(state);
   return { state, percent, storage, conflictCount, hasStorageWarning, label, icon };
 }
@@ -121,6 +125,7 @@ export function updateStatusAttributes(
 ) {
   const summary = getStatusSummary(source);
 
+  element.toggleClass("synch-status-storage-approaching", summary.storage === "approaching_limit");
   element.toggleClass("synch-status-storage-warning", summary.storage === "near_limit");
   element.toggleClass("synch-status-storage-needs-more", summary.storage === "needs_more_storage");
   element.toggleClass("synch-status-has-conflicts", summary.conflictCount > 0);
@@ -159,7 +164,10 @@ export class SynchStatusBar {
     const openMenu = () => openSynchStatusMenu(this.plugin, this.state, button);
     this.plugin.registerDomEvent(button, "click", openMenu);
     this.plugin.registerDomEvent(button, "keydown", (event: KeyboardEvent) => {
-      if (event.isComposing || (event.key !== "Enter" && event.key !== " " && event.key !== "Spacebar")) {
+      if (
+        event.isComposing ||
+        (event.key !== "Enter" && event.key !== " " && event.key !== "Spacebar")
+      ) {
         return;
       }
       event.preventDefault();
