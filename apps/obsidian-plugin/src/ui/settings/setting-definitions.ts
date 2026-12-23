@@ -1,18 +1,20 @@
-import { normalizeSyncConflictPolicy, type SyncFileRules, type VaultConfigSyncRules } from "@synch/sync-runtime/rules";
-import type {
-  App,
-  SettingDefinition,
-  SettingDefinitionItem,
-} from "obsidian";
+import {
+  normalizeSyncConflictPolicy,
+  type SyncFileRules,
+  type VaultConfigSyncRules,
+} from "@synch/sync-runtime/rules";
+import type { App, SettingDefinition, SettingDefinitionItem } from "obsidian";
 
 import { getServerDeployment } from "../../config";
 import { t } from "../../i18n";
 import { confirmSignOut } from "../modals/confirm-modal";
+import { isBillingManagerRole } from "./format";
 import type { ServerVersionRow } from "./server-version";
 import type { SynchSettingsController } from "./controller";
 import {
   getPluginUpdateRowContent,
   populateAuthenticationSetting,
+  populateChangeVaultPasswordSetting,
   populateDeletedFilesSetting,
   populateFolderRuleRow,
   populateFolderRuleSetting,
@@ -94,11 +96,11 @@ export function buildSynchSettingDefinitions(
   const hasAuthenticatedSession = controller.hasAuthenticatedSession();
   const hasConnectedRemoteVault = controller.hasConnectedRemoteVault();
   const apiBaseUrl = controller.getApiBaseUrl();
-  const isOfficialCloud =
-    getServerDeployment(apiBaseUrl) === "official_cloud";
+  const isOfficialCloud = getServerDeployment(apiBaseUrl) === "official_cloud";
   const isDeviceLoginInProgress = controller.isDeviceLoginInProgress();
   const serverCompatibility = controller.getServerCompatibilityStatus();
-  const syncBlocked = serverCompatibility.state !== "idle" &&
+  const syncBlocked =
+    serverCompatibility.state !== "idle" &&
     serverCompatibility.state !== "server_update_recommended";
   const requestRefresh = (): void => host.requestRefresh();
 
@@ -174,11 +176,7 @@ export function buildSynchSettingDefinitions(
       serverItems.push({
         name: t("setupUri.import"),
         render: (setting) => {
-          populateImportSetupUriSetting(
-            setting,
-            controller,
-            apiBaseUrlOptions.canChangeApiBaseUrl,
-          );
+          populateImportSetupUriSetting(setting, controller, apiBaseUrlOptions.canChangeApiBaseUrl);
         },
       });
     }
@@ -192,9 +190,10 @@ export function buildSynchSettingDefinitions(
   }
 
   if (syncBlocked) {
-    const compatibilityMessage = serverCompatibility.state === "server_update_required"
-      ? t("sync.localEditsPreserved")
-      : serverCompatibility.message;
+    const compatibilityMessage =
+      serverCompatibility.state === "server_update_required"
+        ? t("sync.localEditsPreserved")
+        : serverCompatibility.message;
     definitions.push({
       name: t("sync.paused"),
       aliases: hasConnectedRemoteVault ? [t("sync.disconnect"), t("vault.disconnect")] : [],
@@ -203,9 +202,9 @@ export function buildSynchSettingDefinitions(
         if (hasConnectedRemoteVault) {
           void controller.ensureVaultSettings();
           if (serverCompatibility.state === "sync_unavailable") {
-            setting.addButton(button => button
-              .setButtonText(t("plugin.retryServer"))
-              .onClick(() => controller.syncNow()));
+            setting.addButton((button) =>
+              button.setButtonText(t("plugin.retryServer")).onClick(() => controller.syncNow()),
+            );
           }
           addVaultDisconnectButton(setting, host.app, controller, requestRefresh);
         }
@@ -231,7 +230,7 @@ export function buildSynchSettingDefinitions(
     }
     definitions.push({
       name: t("sync.label"),
-      aliases: [t("sync.start"), t("sync.stop"), t("sync.now")],
+      aliases: [t("sync.start"), t("sync.stop"), t("sync.now"), t("plugin.retryServer")],
       render: (setting) => {
         void controller.ensureVaultSettings();
         host.setSyncRowControls(populateSyncStatusSetting(setting, controller));
@@ -241,7 +240,7 @@ export function buildSynchSettingDefinitions(
       name: t("storage.label"),
       render: (setting) => {
         host.setStorageRowControls(
-          populateStorageStatusSetting(setting, controller),
+          populateStorageStatusSetting(setting, host.app, controller, requestRefresh),
         );
       },
     });
@@ -270,11 +269,10 @@ export function buildSynchSettingDefinitions(
   }
 
   const organizationRole = controller.getOrganizationRole();
+  const isBillingManager = isBillingManagerRole(organizationRole);
   const showSubscription =
     isOfficialCloud &&
-    (hasConnectedRemoteVault
-      ? organizationRole === "owner"
-      : organizationRole === null || organizationRole === "owner");
+    (hasConnectedRemoteVault ? isBillingManager : organizationRole === null || isBillingManager);
 
   // Onboarding follows the current connection state, including after disconnect.
   if (!hasConnectedRemoteVault) {
@@ -343,17 +341,12 @@ export function buildSynchSettingDefinitions(
 
   // Older self-hosted servers lack organization discovery but still support
   // vault management. Keep that capability separate from a verified role.
-  const legacyVaultManagement =
-    !isOfficialCloud && controller.isOrganizationRoleApiUnavailable();
-  if (organizationRole === "owner" || organizationRole === "admin" || legacyVaultManagement) {
+  const legacyVaultManagement = !isOfficialCloud && controller.isOrganizationRoleApiUnavailable();
+  if (isBillingManager || legacyVaultManagement) {
     definitions.push({
       name: t("vault.manage"),
       desc: t("vault.manageDesc"),
       render: (setting) => {
-        // Admins still need the plan status to show the sharing action.
-        if (isOfficialCloud && organizationRole === "admin") {
-          void controller.ensureSubscriptionStatusCheck();
-        }
         populateVaultManageSetting(setting, controller);
       },
     });
@@ -362,12 +355,17 @@ export function buildSynchSettingDefinitions(
   if (hasConnectedRemoteVault) {
     definitions.push(
       {
+        name: t("vault.changePassword"),
+        desc: t("vault.changePasswordDesc"),
+        render: (setting) => {
+          populateChangeVaultPasswordSetting(setting, controller);
+        },
+      },
+      {
         name: t("conflict.header"),
         aliases: [t("conflict.openPane")],
         render: (setting) => {
-          host.setConflictRowControls(
-            populateSyncConflictsSetting(setting, controller),
-          );
+          host.setConflictRowControls(populateSyncConflictsSetting(setting, controller));
         },
       },
       {
@@ -440,9 +438,7 @@ export function getSynchSettingControlValue(
   }
 
   if (key.startsWith("vaultConfigSync.")) {
-    const ruleKey = key.slice(
-      "vaultConfigSync.".length,
-    ) as BooleanKeys<VaultConfigSyncRules>;
+    const ruleKey = key.slice("vaultConfigSync.".length) as BooleanKeys<VaultConfigSyncRules>;
     return controller.getVaultConfigSyncRules()[ruleKey];
   }
 
@@ -471,9 +467,7 @@ export async function setSynchSettingControlValue(
   }
 
   if (key.startsWith("vaultConfigSync.")) {
-    const ruleKey = key.slice(
-      "vaultConfigSync.".length,
-    ) as BooleanKeys<VaultConfigSyncRules>;
+    const ruleKey = key.slice("vaultConfigSync.".length) as BooleanKeys<VaultConfigSyncRules>;
     await controller.updateVaultConfigSyncRule(ruleKey, value === true);
   }
 }
@@ -491,24 +485,14 @@ function buildFileSyncItems(
     fileRuleToggle(t("audio"), t("fileSync.audioDesc"), "includeAudio"),
     fileRuleToggle(t("videos"), t("fileSync.videosDesc"), "includeVideos"),
     fileRuleToggle("PDF", t("fileSync.pdfDesc"), "includePdf"),
-    fileRuleToggle(
-      t("fileSync.other"),
-      t("fileSync.otherDesc"),
-      "includeOtherFiles",
-    ),
+    fileRuleToggle(t("fileSync.other"), t("fileSync.otherDesc"), "includeOtherFiles"),
   ];
 
   items.push(
     {
       name: t("ignorePatterns.header"),
       render: (setting) => {
-        populateIgnorePatternsSetting(
-          setting,
-          host.app,
-          controller,
-          requestRefresh,
-          fileRules,
-        );
+        populateIgnorePatternsSetting(setting, host.app, controller, requestRefresh, fileRules);
       },
     },
     {
@@ -531,14 +515,7 @@ function buildFileSyncItems(
       name: folder,
       searchable: false,
       render: (setting) => {
-        populateFolderRuleRow(
-          setting,
-          controller,
-          requestRefresh,
-          fileRules,
-          folder,
-          "excluded",
-        );
+        populateFolderRuleRow(setting, controller, requestRefresh, fileRules, folder, "excluded");
       },
     });
   }
@@ -546,14 +523,7 @@ function buildFileSyncItems(
   items.push({
     name: t("hiddenFolders.header"),
     render: (setting) => {
-      populateFolderRuleSetting(
-        setting,
-        host.app,
-        controller,
-        requestRefresh,
-        fileRules,
-        "hidden",
-      );
+      populateFolderRuleSetting(setting, host.app, controller, requestRefresh, fileRules, "hidden");
     },
   });
 
@@ -562,14 +532,7 @@ function buildFileSyncItems(
       name: folder,
       searchable: false,
       render: (setting) => {
-        populateFolderRuleRow(
-          setting,
-          controller,
-          requestRefresh,
-          fileRules,
-          folder,
-          "hidden",
-        );
+        populateFolderRuleRow(setting, controller, requestRefresh, fileRules, folder, "hidden");
       },
     });
   }
@@ -599,21 +562,13 @@ function buildFileSyncItems(
         t("configSync.mainSettingsDesc"),
         "mainSettings",
       ),
-      vaultConfigToggle(
-        t("configSync.appearance"),
-        t("configSync.appearanceDesc"),
-        "appearance",
-      ),
+      vaultConfigToggle(t("configSync.appearance"), t("configSync.appearanceDesc"), "appearance"),
       vaultConfigToggle(
         t("configSync.themesAndSnippets"),
         t("configSync.themesAndSnippetsDesc"),
         "themesAndSnippets",
       ),
-      vaultConfigToggle(
-        t("configSync.hotkeys"),
-        t("configSync.hotkeysDesc"),
-        "hotkeys",
-      ),
+      vaultConfigToggle(t("configSync.hotkeys"), t("configSync.hotkeysDesc"), "hotkeys"),
       vaultConfigToggle(
         t("configSync.corePluginList"),
         t("configSync.corePluginListDesc"),
@@ -675,15 +630,18 @@ function buildPendingNetworkDefinitions(
         : t("server.currentOfflineSelfHostedDesc", { url: apiBaseUrl }),
       render: (setting) => {
         setting.addButton((button) =>
-          button.setButtonText(t("auth.signOut")).setDestructive().onClick(async () => {
-            if (!(await confirmSignOut(host.app))) return;
-            button.setDisabled(true);
-            try {
-              await controller.signOutDevice();
-            } finally {
-              host.requestRefresh();
-            }
-          }),
+          button
+            .setButtonText(t("auth.signOut"))
+            .setDestructive()
+            .onClick(async () => {
+              if (!(await confirmSignOut(host.app))) return;
+              button.setDisabled(true);
+              try {
+                await controller.signOutDevice();
+              } finally {
+                host.requestRefresh();
+              }
+            }),
         );
       },
     },
@@ -717,9 +675,7 @@ function buildPendingNetworkDefinitions(
           button
             .setCta()
             .setButtonText(
-              host.isRetryingConnection
-                ? t("network.checking")
-                : t("plugin.retryServer"),
+              host.isRetryingConnection ? t("network.checking") : t("plugin.retryServer"),
             )
             .setDisabled(host.isRetryingConnection)
             .onClick(async () => {
@@ -755,8 +711,7 @@ function diagnosticsDefinitions(
       items: [
         {
           name: t("diagnostics.header"),
-          render: (setting) =>
-            populateSyncDiagnosticsSetting(setting, host.app, host.controller),
+          render: (setting) => populateSyncDiagnosticsSetting(setting, host.app, host.controller),
         },
       ],
     },
